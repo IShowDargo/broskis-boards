@@ -8,7 +8,8 @@
  * which drops runs that were removed from the database. Only boards that changed are written.
  *
  * The same file runs in https://github.com/IShowDargo/broskis-boards every half hour, and here
- * before a build, where public/boards is what the game falls back on.
+ * before a build, where public/boards is what the game falls back on. What the owner took off the
+ * leaderboards is left out. Whether a run gives its time is checked by every browser.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -34,7 +35,11 @@ const plain = (v) =>
     ? Object.fromEntries(Object.entries(v.mapValue.fields ?? {}).map(([k, f]) => [k, plain(f)]))
     : 'integerValue' in v || 'doubleValue' in v
       ? Number(v.integerValue ?? v.doubleValue)
-      : v.stringValue;
+      : 'timestampValue' in v
+        ? Date.parse(v.timestampValue)
+        : 'arrayValue' in v
+          ? (v.arrayValue.values ?? []).map(plain)
+          : v.stringValue;
 
 let reads = 0;
 async function ask(parent, query, tries = 20) {
@@ -52,14 +57,39 @@ async function ask(parent, query, tries = 20) {
   const rows = await response.json();
   const found = rows.filter((r) => r.document);
   reads += Math.max(1, found.length);
-  const runs = found.map(({ document: { name, fields } }) => {
-    delete fields.at;
-    return { uid: name.split('/').at(-1), ...plain({ mapValue: { fields } }) };
-  });
+  const runs = found.map(({ document: { name, fields } }) => ({
+    ...plain({ mapValue: { fields } }),
+    uid: name.split('/').at(-1),
+  }));
   return { runs, last: [Math.floor(Date.parse(rows.at(-1).readTime) / 1000) - MARGIN, 0] };
 }
 
-const fastest = (parent) => ask(parent, { orderBy: [{ field: { fieldPath: 'timeMs' } }] });
+/** Players and runs that the owner took off the leaderboards. */
+async function readHidden() {
+  const response = await fetch(`${root}/moderation/hidden?key=${config.apiKey}`);
+  if (response.status === 404) return {};
+  if (!response.ok) throw new Error(`moderation/hidden: ${response.status}`);
+  return plain({ mapValue: await response.json() });
+}
+const { people = [], runs: single = [] } = await readHidden();
+const isShown = (parent) => {
+  const gone = new Set(single);
+  return ({ uid, timeMs }) => !people.includes(uid) && !gone.has(`${parent}/runs/${uid}@${timeMs}`);
+};
+
+/** Reads on behind hidden runs until the board is full. */
+async function fastest(parent) {
+  const orderBy = [{ field: { fieldPath: 'timeMs' } }];
+  const first = await ask(parent, { orderBy });
+  const runs = first.runs.filter(isShown(parent));
+  let page = first.runs;
+  while (runs.length < SIZE && page.length === SIZE) {
+    const values = [{ integerValue: String(page.at(-1).timeMs) }];
+    page = (await ask(parent, { orderBy, startAt: { values, before: false } })).runs;
+    runs.push(...page.filter(isShown(parent)));
+  }
+  return { runs: runs.slice(0, SIZE), last: first.last };
+}
 const since = (parent, [seconds]) =>
   ask(parent, {
     orderBy: [{ field: { fieldPath: 'at' } }],
@@ -79,7 +109,10 @@ async function copy(parent, always) {
     if (runs.length < SIZE) {
       const again = new Set(runs.map((r) => r.uid));
       const all = [...old.runs.filter((r) => !again.has(r.uid)), ...runs];
-      now = { runs: all.sort((a, b) => a.timeMs - b.timeMs).slice(0, SIZE), last };
+      const shown = all.filter(isShown(parent));
+      // A full board with a gap has to be read again, to know who is next.
+      if (shown.length >= SIZE || old.runs.length < SIZE)
+        now = { runs: shown.sort((a, b) => a.timeMs - b.timeMs).slice(0, SIZE), last };
     }
   }
   now ??= await fastest(parent);
