@@ -1,0 +1,44 @@
+name: Refresh
+
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+    # Mondays, all boards whole.
+    - cron: '22 11 * * 1'
+  workflow_dispatch:
+    inputs:
+      whole:
+        description: Read all boards whole
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: refresh
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: data
+          path: data
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node publish.mjs data ${{ (github.event.schedule == '22 11 * * 1' || inputs.whole) && '--whole' || '' }}
+      - name: Replace the data branch, without history
+        working-directory: data
+        run: |
+          git add -A
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout --quiet --orphan fresh
+          git commit --quiet -m 'Boards'
+          git push --quiet --force origin fresh:data

@@ -1,0 +1,126 @@
+/**
+ * Copies the public leaderboards to files, so that a visitor reads only the runs posted since.
+ *
+ *   node publish.mjs [folder] [--whole]
+ *
+ * A board copied before is only asked for newer runs, which costs one read plus one per new run.
+ * Today's is read whole, as names and outfits may still change. --whole reads the others whole too,
+ * which drops runs that were removed from the database. Only boards that changed are written.
+ *
+ * The same file runs in https://github.com/IShowDargo/broskis-boards every half hour, and here
+ * before a build, where public/boards is what the game falls back on.
+ */
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+
+const SITE = 'https://cross-country-broskis.web.app';
+const FIRST_DAY = '2026-12-18';
+/** Later than this, a day's board is left as it is: hardly anyone runs it any more. */
+const DAYS = 7;
+const SIZE = 100;
+/** A run may be saved a moment after the time it carries, so the last seconds are asked for again. */
+const MARGIN = 5;
+/** Where the career courses are listed, one to a line. Only in the game's own repository. */
+const LIST = 'tests/unit/courses.snap.txt';
+
+const whole = process.argv.includes('--whole');
+const folder = process.argv.slice(2).find((a) => !a.startsWith('--')) ?? 'public/boards';
+
+const config = await (await fetch(`${SITE}/__/firebase/init.json`)).json();
+const root = `https://firestore.googleapis.com/v1/projects/${config.projectId}/databases/(default)/documents`;
+
+const plain = (v) =>
+  'mapValue' in v
+    ? Object.fromEntries(Object.entries(v.mapValue.fields ?? {}).map(([k, f]) => [k, plain(f)]))
+    : 'integerValue' in v || 'doubleValue' in v
+      ? Number(v.integerValue ?? v.doubleValue)
+      : v.stringValue;
+
+let reads = 0;
+async function ask(parent, query, tries = 20) {
+  const response = await fetch(`${root}/${parent}:runQuery?key=${config.apiKey}`, {
+    method: 'POST',
+    body: JSON.stringify({
+      structuredQuery: { from: [{ collectionId: 'runs' }], limit: SIZE, ...query },
+    }),
+  });
+  if (response.status === 429 && tries > 1) {
+    await new Promise((done) => setTimeout(done, 3000));
+    return ask(parent, query, tries - 1);
+  }
+  if (!response.ok) throw new Error(`${parent}: ${response.status}`);
+  const rows = await response.json();
+  const found = rows.filter((r) => r.document);
+  reads += Math.max(1, found.length);
+  const runs = found.map(({ document: { name, fields } }) => {
+    delete fields.at;
+    return { uid: name.split('/').at(-1), ...plain({ mapValue: { fields } }) };
+  });
+  return { runs, last: [Math.floor(Date.parse(rows.at(-1).readTime) / 1000) - MARGIN, 0] };
+}
+
+const fastest = (parent) => ask(parent, { orderBy: [{ field: { fieldPath: 'timeMs' } }] });
+const since = (parent, [seconds]) =>
+  ask(parent, {
+    orderBy: [{ field: { fieldPath: 'at' } }],
+    startAt: {
+      values: [{ timestampValue: new Date(seconds * 1000).toISOString() }],
+      before: false,
+    },
+  });
+
+/** Copies one board. True if it changed. */
+async function copy(parent, always) {
+  const file = join(folder, `${parent}.json`);
+  const old = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
+  let now = null;
+  if (old && !always && old.size === SIZE) {
+    const { runs, last } = await since(parent, old.last);
+    if (runs.length < SIZE) {
+      const again = new Set(runs.map((r) => r.uid));
+      const all = [...old.runs.filter((r) => !again.has(r.uid)), ...runs];
+      now = { runs: all.sort((a, b) => a.timeMs - b.timeMs).slice(0, SIZE), last };
+    }
+  }
+  now ??= await fastest(parent);
+  const print = (runs) => JSON.stringify([...runs].sort((a, b) => (a.uid < b.uid ? -1 : 1)));
+  if (old?.size === SIZE && print(old.runs) === print(now.runs)) return false;
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(
+    file,
+    JSON.stringify({ id: `${parent}/runs`, at: 0, size: SIZE, last: now.last, runs: now.runs }),
+  );
+  return true;
+}
+
+/** The game's own list, or else the one it published with its last build. */
+async function courses() {
+  const kept = join(folder, 'courses.json');
+  if (!existsSync(LIST)) {
+    const response = await fetch(`${SITE}/boards/courses.json`);
+    if (response.ok) writeFileSync(kept, await response.text());
+    return JSON.parse(readFileSync(kept, 'utf8'));
+  }
+  const list = readFileSync(LIST, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => line.split(' ')[0]);
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(kept, JSON.stringify(list));
+  return list;
+}
+
+const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Los_Angeles' }).format();
+const boards = (await courses()).map((c) => ({ parent: `records/${c}`, always: whole }));
+for (let t = Date.parse(FIRST_DAY); ; t += 864e5) {
+  const day = new Date(t).toISOString().slice(0, 10);
+  if (day > today) break;
+  const parent = `courses/${day}-v1`;
+  const late = Date.parse(today) - t > DAYS * 864e5;
+  if (!late || !existsSync(join(folder, `${parent}.json`)))
+    boards.push({ parent, always: day === today || whole });
+}
+
+let changed = 0;
+for (const { parent, always } of boards) if (await copy(parent, always)) changed++;
+console.log(`${boards.length} boards looked at, ${changed} changed, ${reads} reads.`);
