@@ -18,7 +18,10 @@ const SITE = 'https://cross-country-broskis.web.app';
 const FIRST_DAY = '2026-12-18';
 /** Later than this, a day's board is left as it is: hardly anyone runs it any more. */
 const DAYS = 7;
-const SIZE = 100;
+/** The rules refuse longer queries. */
+const PAGE = 100;
+/** A career board has the fastest hundred, a daily one everyone. As in src/net.ts. */
+const sizeOf = (parent) => (parent.startsWith('courses/') ? 5000 : 100);
 /** A run may be saved a moment after the time it carries, so the last seconds are asked for again. */
 const MARGIN = 5;
 /** Where the career courses are listed, one to a line. Only in the game's own repository. */
@@ -46,7 +49,7 @@ async function ask(parent, query, tries = 20) {
   const response = await fetch(`${root}/${parent}:runQuery?key=${config.apiKey}`, {
     method: 'POST',
     body: JSON.stringify({
-      structuredQuery: { from: [{ collectionId: 'runs' }], limit: SIZE, ...query },
+      structuredQuery: { from: [{ collectionId: 'runs' }], limit: PAGE, ...query },
     }),
   });
   if (response.status === 429 && tries > 1) {
@@ -61,7 +64,8 @@ async function ask(parent, query, tries = 20) {
     ...plain({ mapValue: { fields } }),
     uid: name.split('/').at(-1),
   }));
-  return { runs, last: [Math.floor(Date.parse(rows.at(-1).readTime) / 1000) - MARGIN, 0] };
+  const end = found.at(-1)?.document.name;
+  return { runs, end, last: [Math.floor(Date.parse(rows.at(-1).readTime) / 1000) - MARGIN, 0] };
 }
 
 /** Players and runs that the owner took off the leaderboards. */
@@ -77,18 +81,22 @@ const isShown = (parent) => {
   return ({ uid, timeMs }) => !people.includes(uid) && !gone.has(`${parent}/runs/${uid}@${timeMs}`);
 };
 
-/** Reads on behind hidden runs until the board is full. */
+/** Reads on until the board is full or everyone is on it. */
 async function fastest(parent) {
-  const orderBy = [{ field: { fieldPath: 'timeMs' } }];
+  const size = sizeOf(parent);
+  const orderBy = [{ field: { fieldPath: 'timeMs' } }, { field: { fieldPath: '__name__' } }];
   const first = await ask(parent, { orderBy });
   const runs = first.runs.filter(isShown(parent));
-  let page = first.runs;
-  while (runs.length < SIZE && page.length === SIZE) {
-    const values = [{ integerValue: String(page.at(-1).timeMs) }];
-    page = (await ask(parent, { orderBy, startAt: { values, before: false } })).runs;
-    runs.push(...page.filter(isShown(parent)));
+  let page = first;
+  while (runs.length < size && page.runs.length === PAGE) {
+    const values = [
+      { integerValue: String(page.runs.at(-1).timeMs) },
+      { referenceValue: page.end },
+    ];
+    page = await ask(parent, { orderBy, startAt: { values, before: false } });
+    runs.push(...page.runs.filter(isShown(parent)));
   }
-  return { runs: runs.slice(0, SIZE), last: first.last };
+  return { runs: runs.slice(0, size), last: first.last };
 }
 const since = (parent, [seconds]) =>
   ask(parent, {
@@ -103,25 +111,26 @@ const since = (parent, [seconds]) =>
 async function copy(parent, always) {
   const file = join(folder, `${parent}.json`);
   const old = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
+  const size = sizeOf(parent);
   let now = null;
-  if (old && !always && old.size === SIZE) {
+  if (old && !always && old.size === size) {
     const { runs, last } = await since(parent, old.last);
-    if (runs.length < SIZE) {
+    if (runs.length < PAGE) {
       const again = new Set(runs.map((r) => r.uid));
       const all = [...old.runs.filter((r) => !again.has(r.uid)), ...runs];
       const shown = all.filter(isShown(parent));
       // A full board with a gap has to be read again, to know who is next.
-      if (shown.length >= SIZE || old.runs.length < SIZE)
-        now = { runs: shown.sort((a, b) => a.timeMs - b.timeMs).slice(0, SIZE), last };
+      if (shown.length >= size || old.runs.length < size)
+        now = { runs: shown.sort((a, b) => a.timeMs - b.timeMs).slice(0, size), last };
     }
   }
   now ??= await fastest(parent);
   const print = (runs) => JSON.stringify([...runs].sort((a, b) => (a.uid < b.uid ? -1 : 1)));
-  if (old?.size === SIZE && print(old.runs) === print(now.runs)) return false;
+  if (old?.size === size && print(old.runs) === print(now.runs)) return false;
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(
     file,
-    JSON.stringify({ id: `${parent}/runs`, at: 0, size: SIZE, last: now.last, runs: now.runs }),
+    JSON.stringify({ id: `${parent}/runs`, at: 0, size, last: now.last, runs: now.runs }),
   );
   return true;
 }
