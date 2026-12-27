@@ -75,7 +75,10 @@ async function readHidden() {
   if (!response.ok) throw new Error(`moderation/hidden: ${response.status}`);
   return plain({ mapValue: await response.json() });
 }
-const { people = [], runs: single = [] } = await readHidden();
+const { people = [], runs: single = [], names = [] } = await readHidden();
+/** A name the owner refused shows as in src/core/names.ts, also on boards copied before. */
+const clean = (runs) =>
+  runs.map((r) => (names.includes(r.name.toLowerCase()) ? { ...r, name: 'Runner' } : r));
 const isShown = (parent) => {
   const gone = new Set(single);
   return ({ uid, timeMs }) => !people.includes(uid) && !gone.has(`${parent}/runs/${uid}@${timeMs}`);
@@ -125,6 +128,7 @@ async function copy(parent, always) {
     }
   }
   now ??= await fastest(parent);
+  now.runs = clean(now.runs);
   const print = (runs) => JSON.stringify([...runs].sort((a, b) => (a.uid < b.uid ? -1 : 1)));
   if (old?.size === size && print(old.runs) === print(now.runs)) return false;
   mkdirSync(dirname(file), { recursive: true });
