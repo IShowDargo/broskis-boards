@@ -3,9 +3,10 @@
  *
  *   node publish.mjs [folder] [--whole]
  *
- * A board copied before is only asked for newer runs, which costs one read plus one per new run.
- * Today's is read whole, as names and outfits may still change. --whole reads the others whole too,
- * which drops runs that were removed from the database. Only boards that changed are written.
+ * The runs posted since the last time are asked for once, for all boards together: one read for each
+ * run, and one when there is none. Today's board is read whole every two hours, as names and outfits
+ * may still change. --whole reads every board whole, which drops runs that were removed from the
+ * database. Only boards that changed are written. `seen.json` says how far the last time got.
  *
  * The same file runs in https://github.com/IShowDargo/broskis-boards every half hour, and here
  * before a build, where public/boards is what the game falls back on. What the owner took off the
@@ -24,6 +25,7 @@ const PAGE = 100;
 const sizeOf = (parent) => (parent.startsWith('courses/') ? 5000 : 100);
 /** A run may be saved a moment after the time it carries, so the last seconds are asked for again. */
 const MARGIN = 5;
+const WHOLE_MS = 2 * 3600_000;
 /** Where the career courses are listed, one to a line. Only in the game's own repository. */
 const LIST = 'tests/unit/courses.snap.txt';
 
@@ -46,7 +48,7 @@ const plain = (v) =>
 
 let reads = 0;
 async function ask(parent, query, tries = 20) {
-  const response = await fetch(`${root}/${parent}:runQuery?key=${config.apiKey}`, {
+  const response = await fetch(`${root}${parent && `/${parent}`}:runQuery?key=${config.apiKey}`, {
     method: 'POST',
     body: JSON.stringify({
       structuredQuery: { from: [{ collectionId: 'runs' }], limit: PAGE, ...query },
@@ -63,6 +65,7 @@ async function ask(parent, query, tries = 20) {
   const runs = found.map(({ document: { name, fields } }) => ({
     ...plain({ mapValue: { fields } }),
     uid: name.split('/').at(-1),
+    ...(parent ? {} : { board: name.split('/documents/')[1].replace(/\/runs\/[^/]+$/, '') }),
   }));
   const end = found.at(-1)?.document.name;
   return { runs, end, last: [Math.floor(Date.parse(rows.at(-1).readTime) / 1000) - MARGIN, 0] };
@@ -110,15 +113,44 @@ const since = (parent, [seconds]) =>
     },
   });
 
+/** All runs posted since then, by their boards. Null when the database cannot tell. */
+async function newer([seconds]) {
+  const from = [{ collectionId: 'runs', allDescendants: true }];
+  const orderBy = [{ field: { fieldPath: 'at' } }, { field: { fieldPath: '__name__' } }];
+  const boards = new Map();
+  let values = [{ timestampValue: new Date(seconds * 1000).toISOString() }];
+  let before = true;
+  let last;
+  try {
+    for (;;) {
+      const page = await ask('', { from, orderBy, startAt: { values, before } });
+      last ??= page.last;
+      for (const { board, ...run } of page.runs)
+        boards.set(board, (boards.get(board) ?? new Map()).set(run.uid, run));
+      if (page.runs.length < PAGE) return { boards, last };
+      values = [
+        { timestampValue: new Date(page.runs.at(-1).at).toISOString() },
+        { referenceValue: page.end },
+      ];
+      before = false;
+    }
+  } catch (error) {
+    console.error(`Asking board by board: ${error.message}`);
+    return null;
+  }
+}
+
 /** Copies one board. True if it changed. */
-async function copy(parent, always) {
+async function copy(parent, always, news) {
   const file = join(folder, `${parent}.json`);
   const old = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
   const size = sizeOf(parent);
   let now = null;
   if (old && !always && old.size === size) {
-    const { runs, last } = await since(parent, old.last);
-    if (runs.length < PAGE) {
+    const { runs, last } = news
+      ? { runs: [...(news.boards.get(parent)?.values() ?? [])], last: news.last }
+      : await since(parent, old.last);
+    if (news || runs.length < PAGE) {
       const again = new Set(runs.map((r) => r.uid));
       const all = [...old.runs.filter((r) => !again.has(r.uid)), ...runs];
       const shown = all.filter(isShown(parent));
@@ -157,16 +189,41 @@ async function courses() {
 }
 
 const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Los_Angeles' }).format();
+const STATE = join(folder, 'seen.json');
+const seen = existsSync(STATE) ? JSON.parse(readFileSync(STATE, 'utf8')) : null;
+// The first time there is nothing to go on from, so each board is asked, and only the hour is noted.
+const found = await newer(seen?.last ?? [Math.floor(Date.now() / 1000) - MARGIN, 0]);
+const news = seen && !whole ? found : null;
+const fresh = seen?.day === today && Date.now() - seen.whole < WHOLE_MS;
+
 const boards = (await courses()).map((c) => ({ parent: `records/${c}`, always: whole }));
 for (let t = Date.parse(FIRST_DAY); ; t += 864e5) {
   const day = new Date(t).toISOString().slice(0, 10);
   if (day > today) break;
   const parent = `courses/${day}-v1`;
-  const late = Date.parse(today) - t > DAYS * 864e5;
+  const late = Date.parse(today) - t > DAYS * 864e5 && !news?.boards.has(parent);
   if (!late || !existsSync(join(folder, `${parent}.json`)))
-    boards.push({ parent, always: day === today || whole });
+    boards.push({ parent, always: whole || (day === today && !(news && fresh)) });
 }
 
 let changed = 0;
-for (const { parent, always } of boards) if (await copy(parent, always)) changed++;
+for (const { parent, always } of boards) if (await copy(parent, always, news)) changed++;
+
+// For the owner's dashboard, so that it does not have to count them.
+const sizes = {};
+for (const { parent } of boards)
+  if (parent.startsWith('records/')) {
+    const { runs } = JSON.parse(readFileSync(join(folder, `${parent}.json`), 'utf8'));
+    sizes[parent] = runs.length;
+  }
+writeFileSync(join(folder, 'sizes.json'), JSON.stringify(sizes));
+if (found)
+  writeFileSync(
+    STATE,
+    JSON.stringify({
+      last: found.last,
+      day: today,
+      whole: news && fresh ? seen.whole : Date.now(),
+    }),
+  );
 console.log(`${boards.length} boards looked at, ${changed} changed, ${reads} reads.`);
